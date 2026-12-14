@@ -41,7 +41,7 @@ Run `tools/orchestrator.py` (it wires fetch → gate → reconcile → checks �
    Binance copytrading is fetched (wallet-balance endpoint, `copy_line` in config) — no Binance
    screenshot at all. A venue with a genuinely no-API sleeve lists it in `screenshot_sleeves`.
    Salary lands on the payout-role venue's line (`config.RECURRING.salary_to`, Zen) as a
-   `deposit` of `salary_usd_approx` once per snapshot, whatever day it landed; a broker funding
+   `deposit` of `salary_usd_approx` once per calendar month due since the previous snapshot (a skipped month books two; rent likewise); a broker funding
    is a `move` from that line (its cash channel reports it in the period it settles); the
    line's residual (prev + salary − moves − stated balance) is living spend, booked as a
    `withdraw` (wallet fees included). Salary and rent are MANDATORY every period: `recurring_guard`

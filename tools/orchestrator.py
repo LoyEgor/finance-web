@@ -247,15 +247,15 @@ def suggest_transfers(period, ibkr, binance, fetched_items, coin_price_usd, conf
     a closed venue whose money went to the broker is a move FROM that line."""
     out = []
     since, until = period
-    month = until[:7]
+    months = checks.months_due(since, until)
     dust = config.TOL["dust_usd"]
     cat_of = {(i["source"], i["name"]): i["category"] for i in fetched_items}
     payout = salary_line(config)
     prebooked, exits = list(prebooked), list(exits)
     salary = config.RECURRING.get("salary_usd_approx")
-    if payout and salary:  # one salary per snapshot, whatever day it landed
+    for m in months if payout and salary else ():  # one salary per month due, whatever day it landed
         out.append({"type": "deposit", "amount": float(salary), "category": "usd",
-                    "source": payout[0], "name": payout[1], "note": "salary"})
+                    "source": payout[0], "name": payout[1], "note": f"salary {m}"})
     if ibkr:
         venue, mod, data, since, until = ibkr
         fx = data.get("fx") or {}
@@ -341,12 +341,13 @@ def suggest_transfers(period, ibkr, binance, fetched_items, coin_price_usd, conf
                                 "to_category": usdt["category"], "to_source": usdt["source"], "to_name": usdt["name"]})
                     continue
                 out.append({"type": kind, "amount": round(val, 2), **usdt, "note": note})
-    rent = checks.rent_amount(config, month)
     cash_venue = checks._venue_by_role(config, "cash")
     rent_from = config.RECURRING.get("rent_from")
-    if rent and cash_venue and rent_from:
-        out.append({"type": "withdraw", "amount": rent, "category": "usd", "source": cash_venue,
-                    "name": rent_from, "note": "rent"})
+    for m in months:
+        rent = checks.rent_amount(config, m)
+        if rent and cash_venue and rent_from:
+            out.append({"type": "withdraw", "amount": rent, "category": "usd", "source": cash_venue,
+                        "name": rent_from, "note": f"rent {m}"})
     return out
 
 
@@ -729,7 +730,8 @@ def run_live(out_path=None, as_of=None, manual=None, funded=None):
     candidate_items = list(fetched_items)
     cash_venue = checks._venue_by_role(config, "cash")
     rent_from = config.RECURRING.get("rent_from")
-    rent = checks.rent_amount(config, today[:7])
+    rents = {m: checks.rent_amount(config, m) or 0 for m in checks.months_due(since, today)}
+    rent = sum(rents.values())
     fx_map = ibkr_ctx[2].get("fx") if ibkr_ctx else None
     stated = parse_manual(manual, fx_map, config)
     manual_keys = set(stated)
@@ -773,7 +775,7 @@ def run_live(out_path=None, as_of=None, manual=None, funded=None):
             val = round(val - rent, 2)
             y, mo = int(today[:4]), int(today[5:7])
             nxt = f"{y + (mo == 12):04d}-{(mo % 12) + 1:02d}"
-            print(f"  RENT {today[:7]}: {rent:,.0f} — tell the user; next month {nxt}: "
+            print(f"  RENT {', '.join(f'{m}: {a:,.0f}' for m, a in rents.items())} — tell the user; next month {nxt}: "
                   f"{checks.rent_amount(config, nxt) or 0:,.0f}.")
             print(f"  {rent_from}: {meta['val']:,.0f} - rent {rent:,.0f} = {val:,.0f} "
                   f"(config.RECURRING; say so if the cash differs).")

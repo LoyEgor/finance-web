@@ -141,7 +141,7 @@ BENCHMARKS = ["VOO", "VT"]
 # placeholders — replace with your own in config.py.
 RECURRING = {
     # Salary is fixed in USD and lands on the payout-role venue's line `salary_to` once
-    # per snapshot, whatever the day; whatever is not forwarded to the broker is living
+    # per calendar month due since the previous snapshot, whatever the day; whatever is not forwarded to the broker is living
     # spend, so the orchestrator books deposit + moves + a residual withdraw from that line.
     "salary_usd_approx": 0,
     "salary_to": "EUR Cash (Payout)",
