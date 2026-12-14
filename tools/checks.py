@@ -678,9 +678,16 @@ def _self_test():
       - _is_stable_asset matches the asset CODE, not a substring of the display name;
       - vanished_venue is silenced only by an exit explaining the WHOLE position;
       - coverage_gate fires on a half-parsed window, not only on a wholly missing one;
-      - price_anchor charges the flow no period return ONLY on the anchoring venue.
+      - price_anchor charges the flow no period return ONLY on the anchoring venue;
+      - run_live deducts one rent from home cash after a two-month snapshot, and suggests it once.
     """
+    import contextlib
+    import io
+    import json
+    import os
+    import tempfile
     import types
+    import orchestrator
 
     cfg = types.SimpleNamespace(
         VENUES={"Broker": {"method": "api", "role": "broker", "required_channels": []},
@@ -729,6 +736,33 @@ def _self_test():
     assert _rent_flags(nov_dec, (600, "rent"), (500, "rent")) == [], "each month at its amount, any order -> no flag"
     assert _rent_flags(nov_dec, (500, "rent"), (500, "rent")) == [off], "500 where 600 is due -> MUST flag"
     assert _rent_flags(nov_dec, (500, ""), (600, "rent 2027-01, prepaid")) == [missing], "a prepayment covers no month due"
+
+    # The whole live pipeline, no api venue: the snapshot after a two-rent December.
+    jan = types.SimpleNamespace(**{**vars(cfg), "BASE_CCY": "USD", "VENUES": {"Home": cfg.VENUES["Home"]}, "RECURRING": {
+        **cfg.RECURRING, "rent_by_month_parity": {"odd": 600, "even": 600}, "rent_adjust_usd": {"2026-11": -100}}})
+    december = [{**rent_row, "amount": a, "note": f"rent {m}"} for a, m in ((500, "2026-11"), (600, "2026-12"))]
+    mods = (orchestrator, orchestrator.reconcile, orchestrator.simplify_transfers)
+    real_cfgs, real_dir = [m.config for m in mods], orchestrator.reconcile.DATA_DIR
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, body in (("2026-12", {"portfolio": [{"id": reconcile.STABLE_CAT, "items": [
+                               {"name": "Home", "source": "Home", "val": 2000}]}]}),
+                           ("transfers-2026-12", {"transfers": december})):
+            with open(os.path.join(tmp, f"{name}.json"), "w") as fh:
+                json.dump({"meta": {"date": "2026-12-11"}, **body}, fh)
+        try:
+            for m in mods:
+                m.config = jan
+            orchestrator.reconcile.DATA_DIR = tmp
+            with contextlib.redirect_stdout(io.StringIO()):
+                orchestrator.run_live(os.path.join(tmp, "draft.out"), as_of="2027-01-15")
+        finally:
+            for m, c in zip(mods, real_cfgs):
+                m.config = c
+            orchestrator.reconcile.DATA_DIR = real_dir
+        with open(os.path.join(tmp, "draft.out")) as fh:
+            draft = json.load(fh)
+    assert [i["val"] for i in draft["candidate_items"]] == [1400], "January deducts exactly one 600"
+    assert [(t["amount"], t["note"]) for t in draft["suggested_transfers"]] == [(600, "rent 2027-01")], "...suggested once"
 
     assert not _is_stable_asset("DAILY DIP FUND", "stocks", cfg), "DAI is not a substring match"
     assert _is_stable_asset("USDT", "crypto", cfg), "a bare stablecoin code is stable"
