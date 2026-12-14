@@ -16,6 +16,7 @@ BENCHMARKS / RECURRING / TOL / BASE_CCY). Nothing here hard-codes a ticker, venu
 or amount. The reconciliation math (asset_key, adjustments, cat_netflow) is
 imported from reconcile.py — not re-implemented.
 """
+import re
 from collections import defaultdict
 
 import reconcile
@@ -274,6 +275,33 @@ def months_due(since, until):
     return [f"{i // 12:04d}-{i % 12 + 1:02d}" for i in range(first, last + 1)]
 
 
+def rent_rows(transfers, config):
+    """The recorded rent: usd withdraws from the cash-role venue."""
+    cash_venue = _venue_by_role(config, "cash")
+    return [t for t in transfers
+            if t.get("type") == "withdraw"
+            and cash_venue and t.get("source") == cash_venue
+            and t.get("category") == reconcile.STABLE_CAT]
+
+
+def match_rent(rents, due):
+    """Pair rent rows with the months due ({month: amount}): by the YYYY-MM the note names,
+    then the unnamed rows by amount, then in order. Returns ({month: row}, unpaired rows);
+    a row naming another month (a prepayment) never covers a month due here."""
+    def named(r):
+        m = re.search(r"\b\d{4}-\d{2}\b(?!-)", r.get("note") or "")
+        return m and m.group()
+    paid, rest = {}, list(rents)
+    for fits in (lambda r, m: named(r) == m,
+                 lambda r, m: not named(r) and abs(float(r["amount"]) - due[m]) <= 0.01,
+                 lambda r, m: not named(r)):
+        for m in due:
+            i = next((i for i, r in enumerate(rest) if m not in paid and fits(r, m)), None)
+            if i is not None:
+                paid[m] = rest.pop(i)
+    return paid, rest
+
+
 def _period_pair(period):
     """ctx['period'] is {'prev_date', 'curr_date'}; the guards take a (since, until) pair."""
     if isinstance(period, dict):
@@ -285,7 +313,8 @@ def recurring_guard(transfers, config, month=None, period=None):
     """Recurring-money invariants from config.RECURRING (flags only, never edits):
       - rent: > config.RECURRING['rent_per_month'] home-cash withdraws per month
         due => duplicate flag (a withdraw from the cash-role venue, usd category);
-        fewer rent withdraws than months the rule says one is due => MISSING flag.
+        a month the rule says is due without its own withdraw => MISSING flag;
+        a withdraw off its month's amount => flag. A month at 0 (prepaid) expects none.
       - salary: an external deposit into the payout-role venue (broker-role when
         there is none) far from salary_usd_approx => flag (raise/cut/partial month
         or a mis-entry); fewer such deposits than months due => MISSING flag — one
@@ -300,30 +329,34 @@ def recurring_guard(transfers, config, month=None, period=None):
     """
     out = []
     rec = config.RECURRING
-    cash_venue = _venue_by_role(config, "cash")
     broker_venue = _venue_by_role(config, "broker")
 
-    rents = [t for t in transfers
-             if t.get("type") == "withdraw"
-             and cash_venue and t.get("source") == cash_venue
-             and t.get("category") == reconcile.STABLE_CAT]
+    rents = rent_rows(transfers, config)
     months = months_due(*period) if period else [month]
-    limit = rec.get("rent_per_month", 1) * len(months)
+    expected = {m: a for m in months if (a := rent_amount(config, m)) is not None}
+    limit = rec.get("rent_per_month", 1) * sum(expected.get(m) != 0 for m in months)
     if len(rents) > limit:
         out.append(_finding(
             "recurring_guard", "warn",
             f"duplicate rent: {len(rents)} home-cash withdraws this period (> {limit} expected).",
             {"rows": rents}))
-    expected = {m: a for m in months if (a := rent_amount(config, m)) is not None}
-    due = [m for m in months if expected.get(m)]
-    if len(rents) < len(due):
+    due = {m: a for m, a in expected.items() if a}
+    paid, rest = match_rent(rents, due)
+    if len(paid) < len(due):
         out.append(_finding(
             "recurring_guard", "warn",
-            f"rent {', '.join(f'{expected[m]:,.0f} for {m}' for m in due)} is NOT booked "
-            f"({len(rents)} of {len(due)}; config.RECURRING.rent_by_month_parity) — "
+            f"rent {', '.join(f'{a:,.0f} for {m}' for m, a in due.items() if m not in paid)} is NOT booked "
+            f"({len(paid)} of {len(due)}; config.RECURRING.rent_by_month_parity) — "
             f"every report carries it; set the rule to 0 if the rent stopped.",
             {"expected": expected}))
-    for r in rents:
+    for m, r in paid.items():
+        amt = float(r["amount"])
+        if abs(amt - due[m]) > 0.01:
+            out.append(_finding(
+                "recurring_guard", "info",
+                f"rent amount {amt:,.0f} differs from the {m} rule ({due[m]:,.0f}) — confirm (legit one-offs happen).",
+                {"row": r}))
+    for r in rest:
         amt = float(r["amount"])
         if expected and all(abs(amt - e) > 0.01 for e in expected.values()):
             out.append(_finding(
@@ -683,6 +716,19 @@ def _self_test():
     two = ("2026-06-27", "2026-08-28")
     assert _missing([_fund(salary), rent_row], two) == {"rent", "salary"}, "one of two months booked -> both MISSING"
     assert _missing([_fund(salary), rent_row] * 2, two) == set(), "both months booked -> nothing missing"
+
+    def _rent_flags(period, *rows):
+        return [f["message"].split(" ", 2)[:2] for f in recurring_guard(
+                    [{**rent_row, "amount": a, "note": n} for a, n in rows], cfg, period=period)
+                if "rent" in f["message"]]
+    dup, off, missing = ["duplicate", "rent:"], ["rent", "amount"], ["rent", "600"]
+    nov_dec, dec_jan = ("2026-10-29", "2026-12-11"), ("2026-11-30", "2027-01-05")
+    cfg.RECURRING["rent_adjust_usd"] = {"2027-01": -500}  # January prepaid
+    assert _rent_flags(dec_jan, (600, "rent")) == [], "a prepaid month expects no rent"
+    assert _rent_flags(dec_jan, (600, "rent"), (600, "rent")) == [dup], "a prepaid month must not raise the limit"
+    assert _rent_flags(nov_dec, (600, "rent"), (500, "rent")) == [], "each month at its amount, any order -> no flag"
+    assert _rent_flags(nov_dec, (500, "rent"), (500, "rent")) == [off], "500 where 600 is due -> MUST flag"
+    assert _rent_flags(nov_dec, (500, ""), (600, "rent 2027-01, prepaid")) == [missing], "a prepayment covers no month due"
 
     assert not _is_stable_asset("DAILY DIP FUND", "stocks", cfg), "DAI is not a substring match"
     assert _is_stable_asset("USDT", "crypto", cfg), "a bare stablecoin code is stable"

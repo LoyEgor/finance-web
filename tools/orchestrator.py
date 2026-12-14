@@ -235,7 +235,7 @@ def _line_val(items, line):
     return next((i["val"] for i in items if (i["source"], i["name"]) == line), 0.0)
 
 
-def suggest_transfers(period, ibkr, binance, fetched_items, coin_price_usd, config, prebooked=(), exits=()):
+def suggest_transfers(period, ibkr, binance, fetched_items, coin_price_usd, config, prebooked=(), exits=(), recorded=()):
     """Draft rows in the data/transfers-*.json schema from what the channels DO see:
     broker trades and cash movements, exchange external legs, and the rent/salary
     rules. Internal moves no channel reports (copytrading <-> spot, exchange <->
@@ -244,7 +244,8 @@ def suggest_transfers(period, ibkr, binance, fetched_items, coin_price_usd, conf
     line — the only place external funding comes from (config role "payout") — unless
     `prebooked` (see prebooked_funding) already holds it from the previous period, or it
     matches a line the user just stated as 0 (`exits`: (category, source, name, prev value)) —
-    a closed venue whose money went to the broker is a move FROM that line."""
+    a closed venue whose money went to the broker is a move FROM that line. A month whose
+    rent is already in the period's `recorded` transfers is not suggested again."""
     out = []
     since, until = period
     months = checks.months_due(since, until)
@@ -343,9 +344,10 @@ def suggest_transfers(period, ibkr, binance, fetched_items, coin_price_usd, conf
                 out.append({"type": kind, "amount": round(val, 2), **usdt, "note": note})
     cash_venue = checks._venue_by_role(config, "cash")
     rent_from = config.RECURRING.get("rent_from")
-    for m in months:
-        rent = checks.rent_amount(config, m)
-        if rent and cash_venue and rent_from:
+    due = {m: a for m in months if (a := checks.rent_amount(config, m))}
+    paid, _ = checks.match_rent(checks.rent_rows(recorded, config), due)
+    for m, rent in due.items():
+        if m not in paid and cash_venue and rent_from:
             out.append({"type": "withdraw", "amount": rent, "category": "usd", "source": cash_venue,
                         "name": rent_from, "note": f"rent {m}"})
     return out
@@ -738,10 +740,11 @@ def run_live(out_path=None, as_of=None, manual=None, funded=None):
     prev_rows = [{"source": m["source"], "name": m["name"], "val": m["val"]} for m in prev["items"].values()]
     exits = [(m["cat"], m["source"], m["name"], m["val"]) for m in prev["items"].values()
              if stated.get((m["source"], m["name"]), (None,))[0] == 0 and m["val"] > config.TOL["dust_usd"]]
+    raw = reconcile.transfers_for_period(reconcile.load_groups(), since, today)
     suggested = suggest_transfers(
         (since, today), ibkr_ctx and (ibkr_ctx[0], ibkr_ctx[1], ibkr_ctx[2], since, today),
         binance_ctx and (binance_ctx[0], binance_flows), fetched_items, coin_price_usd, config,
-        prebooked_funding(prev["date"][:7], config), exits)
+        prebooked_funding(prev["date"][:7], config), exits, raw)
     if funded:
         # Money the payout wallet already sent to the broker but the EOD statement has
         # not settled: it belongs to the broker cash NOW, and next period's cashtx row
@@ -797,8 +800,6 @@ def run_live(out_path=None, as_of=None, manual=None, funded=None):
             "ETF_REGION (config.py AND js/app.js), a non-equity (T-bills, bonds) into config.BROKER_CATEGORY.",
             {"symbols": fresh}))
 
-    groups = reconcile.load_groups()
-    raw = reconcile.transfers_for_period(groups, prev["date"], curr["date"])
     transfers = simplify_transfers.simplify(raw)
     # The CLI path aborts here; the live path must not quietly hand a draft to the
     # skill with a net flow that no longer matches the recorded book.
